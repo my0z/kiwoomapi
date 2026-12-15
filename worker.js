@@ -129,6 +129,35 @@ function isTradingActiveKST(date) {
   return minutes >= 9 * 60 + 1 && minutes < 15 * 60 + 50; // 09:01 ~ 15:50 미만
 }
 
+// 작업: 2026-12-15 17:58 - 15:15 기준 신규 편입 마감 + 장마감 전량정리 시작 시각 (둘이 같아야 새로 담자마자 정리되는 일이 없음)
+const DAY_CLOSE_MINUTES = 15 * 60 + 15;
+function kstNowParts() {
+  const kst = new Date(Date.now() + 9 * 3600 * 1000);
+  return { dateKey: kst.toISOString().slice(0, 10), minutes: kst.getUTCHours() * 60 + kst.getUTCMinutes() };
+}
+function isNewEntryAllowedKST() {
+  return isTradingActiveKST(new Date()) && kstNowParts().minutes < DAY_CLOSE_MINUTES;
+}
+
+// 작업: 2026-12-15 17:58 - 손실로 청산된 종목은 당일 자동편입 금지 (실측: 손절 후 60분 내 재진입 57건 평균 -0.81% / 승률 22.8%)
+// 모든 청산 경로가 recordWatchlistExitPerformance를 거치므로 거기서 한 번만 표시함. 수동 별표 추가는 막지 않음.
+async function markStoppedToday(env, code) {
+  try {
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS watchlist_stop_ban (code TEXT PRIMARY KEY, stopped_on TEXT)`).run();
+    await env.DB.prepare(
+      `INSERT INTO watchlist_stop_ban (code, stopped_on) VALUES (?, ?)
+       ON CONFLICT(code) DO UPDATE SET stopped_on = excluded.stopped_on`
+    ).bind(code, kstNowParts().dateKey).run();
+  } catch (e) {
+    console.error("재진입 금지 표시 실패:", code, e.message || e); // 표시 실패해도 청산은 진행
+  }
+}
+async function isStoppedToday(env, code) {
+  const row = await env.DB.prepare(`SELECT 1 FROM watchlist_stop_ban WHERE code = ? AND stopped_on = ?`)
+    .bind(code, kstNowParts().dateKey).first().catch(() => null); // 테이블이 아직 없으면 금지 종목도 없음
+  return !!row;
+}
+
 // 장마감(15:30) 직후, 그 시점 화면에 떠 있던 종목들을 하나씩 정확하게 재조회해서
 // 배치 수집(2분 간격이라 정각과 살짝 어긋날 수 있음)보다 정확한 최종 종가를 남김.
 // ka10027(배치) 대신 종목별 ka10007(개별 시세)이라 초당1건 제한 때문에 종목당 1.1초 걸림.
@@ -139,6 +168,7 @@ function isTradingActiveKST(date) {
 // 더 이상 추적을 못 하게 되므로, 아직 기록 안 된 horizon(30/60분)에 대해 삭제 시점 가격을 "확정 결과"로 남겨둠.
 // 그래야 performance-report가 "살아남은 것만" 좋게 보이는 왜곡(생존 편향) 없이 실제 승률을 반영함.
 async function recordWatchlistExitPerformance(env, w, exitPrice, actualPnlPct) {
+  if (actualPnlPct < 0) await markStoppedToday(env, w.code);
   try {
     // 실제 손익 부호에 맞는 라벨을 붙임 - 예전엔 익절이든 손절이든 무조건 "손절삭제"로 고정 기록돼서,
     // performance-report의 bySignal 분류(손절삭제 카테고리)에 익절 종료 건과 손절 종료 건이 뒤섞여
@@ -194,6 +224,9 @@ async function checkWatchlistRiskLevels(env) {
   const AUTO_TAKE_PROFIT_PNL_PCT = 4;
   const TRAIL_ACTIVATE_PCT = 2.0; // 이 손익률에 한 번이라도 도달하면 트레일링 스톱 활성화
   const TRAIL_DISTANCE_PCT = 1.5; // 활성화 후 고점 대비 이만큼 밀리면 조기 청산
+  // 작업: 2026-12-15 17:58 - 15:15부터는 손익과 무관하게 전량 정리해서 다음 날 개장 갭에 노출되지 않게 함.
+  // 시세 조회에 실패한 종목은 남겨두고 다음 틱(15:46까지)에 재시도. 최종 안전망은 relay의 15:50 final-sweep.
+  const dayClose = kstNowParts().minutes >= DAY_CLOSE_MINUTES;
   const stillHeldCodes = new Set(items.map((it) => it.code));
 
   for (const w of items) {
@@ -201,7 +234,7 @@ async function checkWatchlistRiskLevels(env) {
       const quoteRaw = await kiwoomQuote(env, token, w.code);
       const quote = parseKiwoomQuote(quoteRaw);
 
-      if (w.entry_price && w.entry_price > 0) {
+      if (w.entry_price && w.entry_price > 0 && quote.price > 0) {
         const pnlPct = ((quote.price - w.entry_price) / w.entry_price) * 100;
 
         const peakRow = await env.DB.prepare(`SELECT peak_pnl_pct FROM watchlist_peak WHERE code = ?`).bind(w.code).first().catch(() => null);
@@ -219,7 +252,7 @@ async function checkWatchlistRiskLevels(env) {
         // -1.5% 밀리면(최소 +0.5%는 확정 확보한 채로) 조기 확정 - 계속 오르면 익절선까지 안 잘림.
         const trailingHit = peak >= TRAIL_ACTIVATE_PCT && pnlPct <= peak - TRAIL_DISTANCE_PCT;
 
-        if (pnlPct <= AUTO_REMOVE_PNL_PCT || pnlPct >= AUTO_TAKE_PROFIT_PNL_PCT || trailingHit) {
+        if (dayClose || pnlPct <= AUTO_REMOVE_PNL_PCT || pnlPct >= AUTO_TAKE_PROFIT_PNL_PCT || trailingHit) {
           const reason = pnlPct >= 0 ? "익절" : "손절"; // trailingHit도 peak>=2%였으므로 pnlPct는 항상 +0.5% 이상
           // 삭제되면 watchlist에서 사라져서 trackWatchlistPerformance가 못 보게 됨 -
           // 확정 손익을 먼저 기록해둬야 성과 통계가 "살아남은 것만" 반영하는 왜곡을 피함
@@ -227,8 +260,7 @@ async function checkWatchlistRiskLevels(env) {
           await env.DB.prepare(`DELETE FROM watchlist WHERE code = ?`).bind(w.code).run();
           await env.DB.prepare(`DELETE FROM watchlist_risk_status WHERE code = ?`).bind(w.code).run();
           await env.DB.prepare(`DELETE FROM watchlist_peak WHERE code = ?`).bind(w.code).run();
-          const tag = trailingHit ? reason + "(트레일링)" : reason;
-          await logSystemEvent(env, "watchlist_auto_removed", `${w.name}(${w.code}) 손익률 ${pnlPct.toFixed(2)}% 자동삭제[${reason}] [cron]`);
+          await logSystemEvent(env, "watchlist_auto_removed", `${w.name}(${w.code}) 손익률 ${pnlPct.toFixed(2)}% 자동삭제[${reason}] [${dayClose ? "장마감정리" : trailingHit ? "cron 트레일링" : "cron"}]`);
           checked++;
           continue;
         }
@@ -364,29 +396,16 @@ function computeRealisticPnlServer(entryPrice, exitPrice, budget) {
   return { qty, netPnlAmount, netPnlPct };
 }
 
-// 새 종목을 담기 전에 기존 종목들 중에서만 자리를 비워둠 - enforceWatchlistCap(삽입 후 전체를
-// 손익률로 정렬해서 자름)과 순서가 다른 게 핵심. 예전엔 삽입 후에 전체(방금 넣은 것 포함)를
-// 비교했는데, 방금 넣은 종목은 pnl≈0이라 기존 보유(대부분 양수)보다 항상 "최악"으로 잡혀서
-// 편입되자마자 몇 초 안에 퇴출당하는 문제가 있었음(외부 분석: 12:22 배치 10종목 중 7건이
-// 수 초 내 삭제, 그중 6건은 pnl=0인 채로 "익절삭제" 라벨이 붙어 통계까지 오염시킴).
-// 이 함수는 삽입 전에 호출해서, 방금 넣을 종목이 아예 비교 대상에 안 들어가게 함.
-async function makeRoomForNewEntry(env, protectedCode) {
-  const countRow = await env.DB.prepare(`SELECT COUNT(*) AS c FROM watchlist`).first().catch(() => null);
-  const overCount = countRow ? countRow.c - (WATCHLIST_MAX_SIZE - 1) : 0; // 삽입 후 정확히 MAX가 되도록 MAX-1까지 비움
-  if (overCount <= 0) return;
-  await evictWorstWatchlistEntries(env, overCount, protectedCode);
-}
-
-// 관심종목 중 손익률이 가장 나쁜 순으로 n개를 실제 현재가로 청산 - enforceWatchlistCap과
-// makeRoomForNewEntry가 공용으로 씀. protectedCode가 있으면 그 종목은 아무리 성적이 나빠도
-// 이번 청산 대상에서 제외함 - 방금 막 추가된 종목이 pnl≈0이라 "최악"으로 잘못 잡히는 것 방지.
-async function evictWorstWatchlistEntries(env, n, protectedCode) {
+// 작업: 2026-12-15 17:58 - 관심종목 중 손익률이 가장 나쁜 순으로 n개를 실제 현재가로 청산. enforceWatchlistCap 전용.
+// 신규 편입은 정원이 차면 POST 핸들러가 거절하므로 더 이상 기존 종목을 밀어내지 않음 (예전엔 화면은 10개까지 담고
+// 서버는 10개가 되는 순간 최악 종목을 빼서 손절선/익절선에 닿기도 전에 조기 청산되는 일이 반복됐음).
+async function evictWorstWatchlistEntries(env, n) {
   const allRes = await env.DB.prepare(
     `SELECT code, name, entry_price, added_at, source_board, added_state FROM watchlist`
   )
     .all()
     .catch(() => ({ results: [] }));
-  const all = (allRes.results || []).filter((w) => w.code !== protectedCode);
+  const all = allRes.results || [];
   if (!all.length) return;
 
   let liveStocks = {};
@@ -529,9 +548,8 @@ async function collectAndTagSnsBuzz(env, code, name, addedAt) {
 
 // 관심종목 전역 상한(10개) - 장중 종목 수가 많아질수록 relay 실시간 구독/렌더링 부하가 커져서
 // (체감상 버벅거림) 10개로 못박음. 유입 경로(조건검색 자동편입/수동 별표 클릭) 관계없이 항상 적용.
-// cron(scheduled)에서 매틱 호출함 - 새 추가가 없어도(예: 배포 직후 이미 상한을 넘겨 갖고 있던 경우)
-// 저절로 정리되게 하기 위한 안전망. 평소엔 POST 핸들러의 makeRoomForNewEntry가 삽입 전에 미리
-// 자리를 비워서 상한을 안 넘기므로, 이 함수는 그 사이 race condition으로 인한 초과분만 정리하면 됨.
+// 작업: 2026-12-15 17:58 - 신규 편입은 POST 핸들러가 정원 확인 후 거절하므로 평소엔 할 일이 없음. 정원 값을 줄여 배포한 경우처럼
+// 이미 초과한 상태를 정리하는 안전망으로 cron(scheduled)에서 매틱 호출함.
 const WATCHLIST_MAX_SIZE = 10;
 async function enforceWatchlistCap(env) {
   const countRow = await env.DB.prepare(`SELECT COUNT(*) AS c FROM watchlist`).first().catch(() => null);
@@ -861,6 +879,41 @@ async function getLatest(env) {
 function clientScript() {
   return `
 function fmt(n){ return Number(n).toLocaleString(); }
+
+// ---------- 관심종목 쓰기 인증 — 작업: 2026-12-15 17:58 ----------
+// 추가/삭제 API가 관리자 키를 요구함. 기기마다 한 번만 입력하면 이 브라우저에 저장됨.
+let adminKey = '';
+try { adminKey = localStorage.getItem('kiwoomAdminKey') || ''; } catch (e) {}
+function setAdminKey(key) {
+  adminKey = key;
+  try { key ? localStorage.setItem('kiwoomAdminKey', key) : localStorage.removeItem('kiwoomAdminKey'); } catch (e) {}
+  document.getElementById('adminKeyBar').style.display = key ? 'none' : 'block';
+}
+async function askAdminKey() {
+  const key = (prompt('관리자 키를 입력하세요') || '').trim();
+  if (!key) return false;
+  const res = await fetch('/api/watchlist-entries', { headers: { 'X-Admin-Key': key } }).catch(() => null);
+  if (!res || !res.ok) { alert(res && res.status === 401 ? '관리자 키가 맞지 않습니다.' : '키를 확인하지 못했습니다. 다시 시도해주세요.'); return false; }
+  setAdminKey(key);
+  return true;
+}
+async function watchlistWrite(path, options) {
+  if (!adminKey && !(await askAdminKey())) throw new Error('관리자 키가 필요합니다');
+  const res = await fetch(path, { ...options, headers: { ...(options.headers || {}), 'X-Admin-Key': adminKey } });
+  if (res.status === 401) setAdminKey(''); // 키가 바뀐 경우 - 다시 입력받음
+  return res;
+}
+// 추가가 거절되면(정원/시간/인증) 먼저 그려둔 화면을 되돌림. 수동 추가일 때만 이유를 알림.
+function rollbackWatchlistAdd(code, message) {
+  renderWatchlist(watchlistItems.filter(x => x.code !== code));
+  document.querySelectorAll('.topPickStar').forEach(el => {
+    if (el.dataset.code === code) { el.classList.remove('active'); el.textContent = '☆'; }
+  });
+  if (currentModalCode === code) updateStarButton(code, currentModalName);
+  if (message) alert('관심종목에 담지 못했습니다: ' + message);
+}
+setAdminKey(adminKey);
+document.getElementById('adminKeyBar').addEventListener('click', askAdminKey);
 
 // ---------- 종목 클릭 모달 ----------
 const modalOverlay = document.getElementById('modalOverlay');
@@ -2273,7 +2326,7 @@ function renderMiniCandles(candles, addedAt) {
 // 모를 수 있음(화면엔 지워졌는데 서버엔 남아있어서 다음 새로고침 때 도로 나타남) - 실패 시
 // 로컬 배열에 되돌리고 사용자에게 알려서 D1과 화면 상태가 어긋난 채로 방치되지 않게 함.
 function deleteWatchlistItem(code, removedItem, removedIndex) {
-  fetch('/api/watchlist?code=' + code, { method: 'DELETE' })
+  watchlistWrite('/api/watchlist?code=' + code, { method: 'DELETE' })
     .then(res => {
       if (!res.ok) throw new Error('삭제 실패 (' + res.status + ')');
     })
@@ -2321,6 +2374,10 @@ function renderWatchlist(items) {
     rows.sort((a, b) => (b.pnl ? b.pnl.netPnlPct : -Infinity) - (a.pnl ? a.pnl.netPnlPct : -Infinity));
   } else if (watchlistSort === 'pnlAsc') {
     rows.sort((a, b) => (a.pnl ? a.pnl.netPnlPct : Infinity) - (b.pnl ? b.pnl.netPnlPct : Infinity));
+  } else {
+    // 추가순: 재포착된 종목은 마지막 포착 시각 기준으로 위로 올림
+    const orderKey = r => Math.max(Date.parse(r.addedAt) || 0, Date.parse(condTouchedAt[r.code]) || 0);
+    rows.sort((a, b) => orderKey(b) - orderKey(a));
   }
 
   if (!rows.length) {
@@ -2476,7 +2533,7 @@ function updateStarButton(code, name, price) {
       watchlistItems = [{ code, name, entry_price: null, added_at: new Date().toISOString(), source_board: sourceBoard, added_state: addedState }, ...watchlistItems];
       renderWatchlist(watchlistItems);
       updateStarButton(code, name, price);
-      fetch('/api/watchlist', {
+      watchlistWrite('/api/watchlist', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code, name, sourceBoard, addedState }),
@@ -2486,9 +2543,11 @@ function updateStarButton(code, name, price) {
           if (data.ok) {
             const w = watchlistItems.find(x => x.code === code);
             if (w) { w.entry_price = data.entryPrice; renderWatchlist(watchlistItems); }
+          } else {
+            rollbackWatchlistAdd(code, data.error);
           }
         })
-        .catch(() => {});
+        .catch(e => rollbackWatchlistAdd(code, e.message));
     }
   };
 }
@@ -2518,7 +2577,7 @@ document.body.addEventListener('click', (e) => {
     star.classList.add('active');
     star.textContent = '★';
     renderWatchlist(watchlistItems);
-    fetch('/api/watchlist', {
+    watchlistWrite('/api/watchlist', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code, name, sourceBoard, addedState }),
@@ -2528,9 +2587,11 @@ document.body.addEventListener('click', (e) => {
         if (data.ok) {
           const w = watchlistItems.find(x => x.code === code);
           if (w) { w.entry_price = data.entryPrice; renderWatchlist(watchlistItems); }
+        } else {
+          rollbackWatchlistAdd(code, data.error);
         }
       })
-      .catch(() => {});
+      .catch(e => rollbackWatchlistAdd(code, e.message));
   }
 });
 
@@ -2589,29 +2650,19 @@ function fmtHHMM(t) {
 // 이번 세션에서 한 번 처리한 code는 autoAddedCondCodes에 남겨서 재편입/재렌더링 때 중복 추가 안 되게 함.
 const autoAddedCondCodes = new Set();
 const AUTO_ADD_MAX = 10; // 관심종목 무한정 늘어나는 것 방지 - 동시 보유 상한
+// 작업: 2026-12-15 17:58 - 재포착된 종목의 맨 위 이동은 화면 정렬로만 처리하고 서버의 최초 편입시각은 건드리지 않음
+const condTouchedAt = {}; // { 종목코드: 마지막 포착 시각(ISO) }
 function autoAddConditionHits(history, condName) {
+  if (!adminKey) return; // 키 입력 전에는 자동편입 안 함 - 처리 표시도 안 남겨서 입력 직후 이어서 처리됨
   const label = '자동편입' + (condName ? '(' + condName + ')' : '');
   for (const h of history) {
     if (h.initial || !h.time) continue; // 최초 스냅샷부터 있던 건 "신규 편입"이 아님
     if (watchlistCodes.has(h.code)) {
-      // 이미 관심종목에 있으면 새로 담지 않고 매번 리스트 맨 위로 이동 (재편입마다 반복 실행)
-      // (클라이언트만 올리면 15초 주기 load()가 서버 added_at 기준으로 되돌려버리므로 서버도 같이 갱신)
-      const idx = watchlistItems.findIndex(w => w.code === h.code);
-      if (idx > 0) {
-        const [w] = watchlistItems.splice(idx, 1);
-        w.added_at = new Date().toISOString();
-        watchlistItems.unshift(w);
+      // 이미 관심종목에 있으면 새로 담지 않고 리스트 맨 위로만 이동 (포착 이벤트당 한 번)
+      if (condTouchedAt[h.code] !== h.at) {
+        condTouchedAt[h.code] = h.at;
+        autoAddedCondCodes.add(h.code + ':' + h.time); // 정리된 뒤 같은 포착 이벤트로 다시 담기지 않게 함
         renderWatchlist(watchlistItems);
-      }
-      if (!autoAddedCondCodes.has(h.code + ':' + h.time)) {
-        autoAddedCondCodes.add(h.code + ':' + h.time); // 같은 편입 이벤트로 중복 POST 방지 (편입시각 단위)
-        const existing = watchlistItems.find(w => w.code === h.code);
-        const nm = existing ? existing.name : h.code;
-        fetch('/api/watchlist', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code: h.code, name: nm, sourceBoard: '실시간포착', addedState: label, touchOnly: true }),
-        }).catch(() => {});
       }
       continue;
     }
@@ -2642,7 +2693,7 @@ function autoAddConditionHits(history, condName) {
     watchlistCodes.add(h.code);
     watchlistItems = [{ code: h.code, name, entry_price: null, added_at: new Date().toISOString(), source_board: '실시간포착', added_state: label }, ...watchlistItems];
     renderWatchlist(watchlistItems);
-    fetch('/api/watchlist', {
+    watchlistWrite('/api/watchlist', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code: h.code, name, sourceBoard: '실시간포착', addedState: label }),
@@ -3728,6 +3779,7 @@ function renderDashboard() {
   <div id="cfUsagePanel" style="display:none;"></div>
 
   <div id="systemStatusBanner" style="display:none;"></div>
+  <div id="adminKeyBar" role="button" style="display:none; margin:8px 0; padding:12px; border-radius:8px; background:#5a3a00; color:#ffd58a; text-align:center; cursor:pointer;">🔒 자동편입 중지 중 - 눌러서 관리자 키 입력</div>
 
   <div class="board">
     <h2>⭐ 관심종목 <span class="intervalTag">(100만원 매수 가정, 수수료·세금 반영)</span></h2>
@@ -4936,29 +4988,29 @@ self.addEventListener('fetch', (e) => {
 
       if (url.pathname === "/api/watchlist" && request.method === "POST") {
         try {
-          const { code, name, sourceBoard, addedState, touchOnly } = await request.json();
+          // 작업: 2026-12-15 17:58 - 인증 / 최초 편입시각 유지 / 당일 재진입 금지 / 정원 초과 시 신규 거절
+          if (!checkAdminKeyHeaderOnly(request, env)) {
+            return Response.json({ ok: false, error: "인증 필요" }, { status: 401 });
+          }
+          const { code, name, sourceBoard, addedState } = await request.json();
           if (!code || !name) return Response.json({ ok: false, error: "code, name 필요" }, { status: 400 });
 
-          // 15:50 이후 신규 편입 중지 (기존 종목 순서 갱신용 touchOnly는 신규 매매가 아니므로 허용)
-          if (!touchOnly && !isTradingActiveKST(new Date())) {
-            return Response.json({ ok: false, error: "15:50 이후 신규 매매 중지" }, { status: 403 });
+          // 이미 담긴 종목은 진입가와 편입시각을 그대로 둠 - 예전엔 재포착 때마다 added_at을 덮어써서
+          // 같은 포지션이 성과 통계에 여러 건으로 중복 기록됐음. (진입가 0원은 조회 실패분이라 아래에서 다시 채움)
+          const existing = await env.DB.prepare(`SELECT entry_price FROM watchlist WHERE code = ?`).bind(code).first();
+          if (existing && existing.entry_price > 0) {
+            return Response.json({ ok: true, entryPrice: existing.entry_price, existing: true });
           }
-
-          // 재편입(이미 관심종목에 있는 종목이 조건검색에 다시 걸림) - 진입가/최초편입시각 건드리지 않고
-          // added_at만 지금 시각으로 올려서 리스트 상단 유지 + added_state에 최신 사유 반영
-          if (touchOnly) {
-            const existing = await env.DB.prepare(`SELECT entry_price FROM watchlist WHERE code = ?`).bind(code).first();
-            if (existing) {
-              await env.DB.prepare(
-                `UPDATE watchlist SET added_at = ?, added_state = ? WHERE code = ?`
-              )
-                .bind(new Date().toISOString(), addedState || "", code)
-                .run();
-              // 유료 전환(2026-08) 이후 KV 쓰기 할당량 걱정 없어져서 즉시 무효화 재도입
-              if (env.CACHE_KV) ctx.waitUntil(env.CACHE_KV.delete("watchlist-quotes-v1").catch(() => {}));
-              return Response.json({ ok: true, entryPrice: existing.entry_price });
-            }
-            // D1에 없는데 클라이언트만 있던 상태(레이스) - 아래 일반 경로로 신규 추가 진행
+          if (!isNewEntryAllowedKST()) {
+            return Response.json({ ok: false, error: "장중 09:01~15:15에만 담을 수 있습니다" }, { status: 403 });
+          }
+          if (String(addedState || "").startsWith("자동편입") && (await isStoppedToday(env, code))) {
+            return Response.json({ ok: false, error: "오늘 손절한 종목이라 자동편입 제외" }, { status: 409 });
+          }
+          const capError = `정원 ${WATCHLIST_MAX_SIZE}개가 찼습니다`;
+          const held = await env.DB.prepare(`SELECT COUNT(*) AS c FROM watchlist WHERE code <> ?`).bind(code).first();
+          if (held.c >= WATCHLIST_MAX_SIZE) {
+            return Response.json({ ok: false, error: capError }, { status: 409 });
           }
 
           let entryPrice = 0;
@@ -4987,18 +5039,17 @@ self.addEventListener('fetch', (e) => {
             }
           }
           const addedAtNow = new Date().toISOString();
-          await env.DB.prepare(
-            `INSERT OR REPLACE INTO watchlist (code, name, added_at, entry_price, source_board, added_state) VALUES (?, ?, ?, ?, ?, ?)`
+          // 시세 조회하는 사이 다른 탭이 먼저 채웠을 수 있어 정원을 INSERT 안에서 한 번 더 확인
+          const ins = await env.DB.prepare(
+            `INSERT OR REPLACE INTO watchlist (code, name, added_at, entry_price, source_board, added_state)
+             SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM watchlist WHERE code <> ?) < ?`
           )
-            .bind(code, name, addedAtNow, entryPrice, sourceBoard || "", addedState || "")
+            .bind(code, name, addedAtNow, entryPrice, sourceBoard || "", addedState || "", code, WATCHLIST_MAX_SIZE)
             .run();
+          if (!ins.meta || !ins.meta.changes) {
+            return Response.json({ ok: false, error: capError }, { status: 409 });
+          }
           await logSystemEvent(env, "watchlist_added", `${name}(${code}) 관심종목 추가 [${sourceBoard || "수동"}]`);
-
-          // 정원초과 정리(relay 왕복 포함)를 백그라운드로 이동 - 예전엔 삽입 전에 매번 기다리게 했는데,
-          // 장중 관심종목이 거의 항상 꽉 차있는 상태라(하루 수십 번 추가/삭제) 활동이 많을수록 이 대기가
-          // 잦아져서 "장중에 버벅거림"의 주요 원인이 됐음. 방금 넣은 종목(code)은 청산 후보에서 제외해
-          // 두므로 백그라운드로 미뤄도 예전 버그(신규종목 pnl≈0으로 즉시퇴출)는 재발하지 않음.
-          ctx.waitUntil(makeRoomForNewEntry(env, code));
 
           // SNS 급등 조짐 태깅 - 응답 속도에 영향 안 주게 백그라운드로 실행. 매수/매도 판단에
           // 아직 안 쓰고 added_state에 태그만 남겨서 며칠간 성과 추적 후 실제 도움되는지 검증할 예정.
@@ -5013,6 +5064,9 @@ self.addEventListener('fetch', (e) => {
       }
 
       if (url.pathname === "/api/watchlist" && request.method === "DELETE") {
+        if (!checkAdminKeyHeaderOnly(request, env)) {
+          return Response.json({ ok: false, error: "인증 필요" }, { status: 401 });
+        }
         try {
           const code = url.searchParams.get("code");
           if (!code) return Response.json({ ok: false, error: "code 누락" }, { status: 400 });
@@ -5125,9 +5179,8 @@ self.addEventListener('fetch', (e) => {
         }
       }
 
-      // relay 전용 - 15:50 일괄정리. 그 시점 관심종목 전체를 훑어서 +3.5%/-1.5% 조건에 걸리는
-      // 종목을 한 번에 익절/손절 확정삭제. 이후(15:50~장마감)엔 다시 매매중지 유지되므로 이 라우트는
-      // 15:50 매매중지 게이트를 우회하는 별도 엔드포인트로 둠 (auto-remove와 게이트 조건이 반대).
+      // 작업: 2026-12-15 17:58 - relay 전용 15:50 일괄정리. 15:15 장마감정리(cron)에서 남은 종목을 조건과 무관하게 전량 청산하는
+      // 최종 안전망. 15:50 매매중지 게이트를 우회하는 별도 엔드포인트 (auto-remove와 게이트 조건이 반대).
       if (url.pathname === "/api/watchlist/final-sweep" && request.method === "POST") {
         if (!checkAdminKeyHeaderOnly(request, env)) {
           return Response.json({ ok: false, error: "인증 필요" }, { status: 401 });
@@ -5194,7 +5247,8 @@ self.addEventListener('fetch', (e) => {
           )
             .bind(code)
             .first();
-          if (w && typeof pnlPct === "number" && w.entry_price > 0) {
+          if (!w) return Response.json({ ok: true, removed: false }); // 다른 경로가 먼저 청산함 - 손절/익절 건수 중복 집계 방지
+          if (typeof pnlPct === "number" && w.entry_price > 0) {
             const exitPrice = w.entry_price * (1 + pnlPct / 100);
             await recordWatchlistExitPerformance(env, w, exitPrice, pnlPct);
           }
