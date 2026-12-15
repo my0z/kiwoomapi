@@ -880,14 +880,14 @@ function clientScript() {
   return `
 function fmt(n){ return Number(n).toLocaleString(); }
 
-// ---------- 관심종목 쓰기 인증 — 작업: 2026-12-15 17:58 ----------
-// 추가/삭제 API가 관리자 키를 요구함. 기기마다 한 번만 입력하면 이 브라우저에 저장됨.
+// ---------- 관심종목 쓰기 인증 — 작업: 2026-12-15 18:28 ----------
+// 추가/삭제 API가 관리자 키를 요구함. 이제 키가 필요한 건 화면에서 직접 별표로 담거나 지울 때뿐임
+// (자동편입은 relay가 자기 키로 처리). 수동 조작 때 처음 한 번만 물어보고 이 브라우저에 저장됨.
 let adminKey = '';
 try { adminKey = localStorage.getItem('kiwoomAdminKey') || ''; } catch (e) {}
 function setAdminKey(key) {
   adminKey = key;
   try { key ? localStorage.setItem('kiwoomAdminKey', key) : localStorage.removeItem('kiwoomAdminKey'); } catch (e) {}
-  document.getElementById('adminKeyBar').style.display = key ? 'none' : 'block';
 }
 async function askAdminKey() {
   const key = (prompt('관리자 키를 입력하세요') || '').trim();
@@ -913,7 +913,6 @@ function rollbackWatchlistAdd(code, message) {
   if (message) alert('관심종목에 담지 못했습니다: ' + message);
 }
 setAdminKey(adminKey);
-document.getElementById('adminKeyBar').addEventListener('click', askAdminKey);
 
 // ---------- 종목 클릭 모달 ----------
 const modalOverlay = document.getElementById('modalOverlay');
@@ -2646,75 +2645,19 @@ function fmtHHMM(t) {
   return s.length >= 4 ? s.slice(0, 2) + ':' + s.slice(2, 4) : s;
 }
 
-// 조건검색 신규편입 종목 관심종목 자동추가 - "이미 충족중이던 것"(initial)은 새 신호가 아니라서 제외,
-// 이번 세션에서 한 번 처리한 code는 autoAddedCondCodes에 남겨서 재편입/재렌더링 때 중복 추가 안 되게 함.
-const autoAddedCondCodes = new Set();
-const AUTO_ADD_MAX = 10; // 관심종목 무한정 늘어나는 것 방지 - 동시 보유 상한
-// 작업: 2026-12-15 17:58 - 재포착된 종목의 맨 위 이동은 화면 정렬로만 처리하고 서버의 최초 편입시각은 건드리지 않음
+// 작업: 2026-12-15 18:28 - 자동편입은 relay가 편입 즉시 직접 처리함(화면이 닫혀 있어도 동작). 대시보드는 담지 않고
+// 이미 관심종목에 있는 종목이 조건에 재포착되면 화면 맨 위로 올리는 정렬만 함(서버의 최초 편입시각은 건드리지 않음).
+const autoAddedCondCodes = new Set(); // "코드:포착시각" - 같은 포착 이벤트로 다시 정렬하지 않게
 const condTouchedAt = {}; // { 종목코드: 마지막 포착 시각(ISO) }
-function autoAddConditionHits(history, condName) {
-  if (!adminKey) return; // 키 입력 전에는 자동편입 안 함 - 처리 표시도 안 남겨서 입력 직후 이어서 처리됨
-  const label = '자동편입' + (condName ? '(' + condName + ')' : '');
+function autoAddConditionHits(history) {
   for (const h of history) {
     if (h.initial || !h.time) continue; // 최초 스냅샷부터 있던 건 "신규 편입"이 아님
-    if (watchlistCodes.has(h.code)) {
-      // 이미 관심종목에 있으면 새로 담지 않고 리스트 맨 위로만 이동 (포착 이벤트당 한 번)
-      if (condTouchedAt[h.code] !== h.at) {
-        condTouchedAt[h.code] = h.at;
-        autoAddedCondCodes.add(h.code + ':' + h.time); // 정리된 뒤 같은 포착 이벤트로 다시 담기지 않게 함
-        renderWatchlist(watchlistItems);
-      }
-      continue;
+    if (!watchlistCodes.has(h.code)) continue;
+    if (condTouchedAt[h.code] !== h.at) {
+      condTouchedAt[h.code] = h.at;
+      autoAddedCondCodes.add(h.code + ':' + h.time);
+      renderWatchlist(watchlistItems);
     }
-    if (autoAddedCondCodes.has(h.code + ':' + h.time)) continue;
-    autoAddedCondCodes.add(h.code + ':' + h.time);
-    if (watchlistCodes.size >= AUTO_ADD_MAX) continue; // 상한 도달 시 더 안 담음 (기존 종목 유지)
-    // "실시간포착" 보드가 실거래 손실의 대부분을 차지한 원인이 필터 없는 무조건 자동편입이었음.
-    // relay가 체결(0B)뿐 아니라 호가잔량(0D)도 구독해서 isTodayHigh/bidTurnedPositive/buyReqSpike/
-    // sellReqThinning을 틱마다 즉시 계산해서 내려줌(2분 cron 배치가 아니라 진짜 실시간).
-    //
-    // isTodayHigh는 하드블록으로 전환함(2026-08-21 외부 분석 근거) - 예전엔 수급신호가 하나라도
-    // 켜져 있으면 통과시켰는데, 자체 실측(당일신고가 실거래 -1.676%~-1.902%/승률 23.5~29.4%,
-    // n=17)이 백테스트보다 훨씬 나쁘고 일관되게 악재였음. 수급신호 3개 조합의 백테스트 edge가
-    // +0.04~0.064%p/틱에 불과해서 isTodayHigh의 악재 edge를 상쇄 못 함 - 즉 "수급신호 있으니
-    // 괜찮다"는 판단 자체가 데이터로 뒷받침이 안 됨. 편입 직후 relay 구독이 아직 안 붙어 데이터가
-    // 없는 경우엔 판단 근거가 없으니 보수적으로 그냥 담음(막지 않음).
-    const liveSig = liveSignalCache[h.code];
-    if (liveSig && liveSig.isTodayHigh) continue;
-
-    // 14시 이후 신규 자동편입 금지 - 마감(15:30)까지 남은 시간이 짧아 +3.5% 익절 도달은 사실상
-    // 어려운데(추세가 이미 진행된 뒤라 추가 상승 여력 제한적) -1.5% 손절은 언제든 가능해서, 늦은
-    // 시간대 진입은 구조적으로 승산이 나쁨. 기존 관심종목 관리(익절/손절/정원초과)는 계속 정상 작동.
-    const kstNow = new Date(Date.now() + 9 * 60 * 60 * 1000);
-    const kstMinutes = kstNow.getUTCHours() * 60 + kstNow.getUTCMinutes();
-    if (kstMinutes >= 14 * 60) continue;
-
-    const name = h.name || (byCodeMap[h.code] && byCodeMap[h.code].name) || h.code;
-    watchlistCodes.add(h.code);
-    watchlistItems = [{ code: h.code, name, entry_price: null, added_at: new Date().toISOString(), source_board: '실시간포착', added_state: label }, ...watchlistItems];
-    renderWatchlist(watchlistItems);
-    watchlistWrite('/api/watchlist', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: h.code, name, sourceBoard: '실시간포착', addedState: label }),
-    })
-      .then(res => res.json())
-      .then(data => {
-        if (data.ok) {
-          const w = watchlistItems.find(x => x.code === h.code);
-          if (w) { w.entry_price = data.entryPrice; renderWatchlist(watchlistItems); }
-        } else {
-          // 서버 저장 실패 시 로컬 상태도 되돌림
-          watchlistCodes.delete(h.code);
-          watchlistItems = watchlistItems.filter(x => x.code !== h.code);
-          renderWatchlist(watchlistItems);
-        }
-      })
-      .catch(() => {
-        watchlistCodes.delete(h.code);
-        watchlistItems = watchlistItems.filter(x => x.code !== h.code);
-        renderWatchlist(watchlistItems);
-      });
   }
 }
 
@@ -2733,7 +2676,7 @@ function renderConditionDock(cond) {
 
   // 편입 이력 기준으로 표시 - 조건에서 금방 빠져나간 종목도 사라지지 않고 남음
   const history = cond.history || [];
-  autoAddConditionHits(history, cond.name);
+  autoAddConditionHits(history);
   const countEl = document.getElementById('conditionDockCount');
   if (countEl) countEl.textContent = history.length ? '(' + history.length + '건 · 현재 조건 ' + (cond.count || 0) + ')' : '';
   if (!history.length) {
@@ -3779,7 +3722,6 @@ function renderDashboard() {
   <div id="cfUsagePanel" style="display:none;"></div>
 
   <div id="systemStatusBanner" style="display:none;"></div>
-  <div id="adminKeyBar" role="button" style="display:none; margin:8px 0; padding:12px; border-radius:8px; background:#5a3a00; color:#ffd58a; text-align:center; cursor:pointer;">🔒 자동편입 중지 중 - 눌러서 관리자 키 입력</div>
 
   <div class="board">
     <h2>⭐ 관심종목 <span class="intervalTag">(100만원 매수 가정, 수수료·세금 반영)</span></h2>
